@@ -1,32 +1,81 @@
 import datetime
-import math
 import re
+import unicodedata
+from decimal import Decimal, ROUND_HALF_UP
 
 import PIL.Image
-from pydantic import validator
+from pydantic import field_validator
 from pydantic.dataclasses import dataclass
 from qrcodegen import QrSegment, QrCode
 
 ENCODING = "ISO-8859-2"
-PATTERN_KODA_NAMENA = re.compile("^[A-Z]{4}$")
-PATTERN_IBAN = re.compile("^[A-Z]{2}\d{2}(\d{4}){3}\d{3}$") # Not really IBAN, but good enough
-PATTERN_REFERENCA = re.compile("^[A-Z]{2}[0-9]{2}[A-Z0-9-]{0,22}$")
+PATTERN_KODA_NAMENA = re.compile(r"^[A-Z]{4}$")
+PATTERN_IBAN = re.compile(r"^[A-Z]{2}\d{2}(\d{4}){3}\d{3}$") # Not really IBAN, but good enough
+PATTERN_REFERENCA = re.compile(r"^[A-Z]{2}[0-9]{2}[A-Z0-9-]{0,22}$")
 
 def _constrain_length(field, maxLength):
     """Validator: ensures that the string does not exceed the given length."""
-    def validatorFn(value):
+    def validatorFn(cls, value):
         if len(value) > maxLength:
             raise ValueError('field too long')
         return value
-    return validator(field, allow_reuse=True)(validatorFn)
+    return field_validator(field)(classmethod(validatorFn))
 
 def _constrain_pattern(field, regex):
     """Validator: ensures that the string matches the given regular expression."""
-    def validatorFn(value):
+    def validatorFn(cls, value):
         if not regex.match(value):
             raise ValueError('incorrectly formatted field')
         return value
-    return validator(field, allow_reuse=True)(validatorFn)
+    return field_validator(field)(classmethod(validatorFn))
+
+def _constrain_encodable(*fields):
+    """Validator: rejects values that would corrupt the UPN string.
+
+    A line break would shift every following field, and a character outside
+    ISO-8859-2 cannot be encoded at all. Use clean_text() on free text first.
+    """
+    def validatorFn(cls, value):
+        if '\n' in value or '\r' in value:
+            raise ValueError('field contains a line break')
+        try:
+            value.encode(ENCODING)
+        except UnicodeEncodeError as e:
+            raise ValueError(f'field contains characters outside {ENCODING}') from e
+        return value
+    return field_validator(*fields)(classmethod(validatorFn))
+
+# Common typographic characters that ISO-8859-2 lacks.
+_REPLACEMENTS = str.maketrans({
+    '\u2018': "'", '\u2019': "'", '\u201a': "'", '\u2032': "'",
+    '\u201c': '"', '\u201d': '"', '\u201e': '"', '\u2033': '"',
+    '\u2010': '-', '\u2011': '-', '\u2012': '-', '\u2013': '-', '\u2014': '-', '\u2212': '-',
+    '\u2026': '...',
+})
+
+def _encodable_char(char):
+    try:
+        char.encode(ENCODING)
+        return char
+    except UnicodeEncodeError:
+        pass
+    # Drop accents the charset lacks (e.g. "è" -> "e"), keeping the base letter.
+    base = ''.join(c for c in unicodedata.normalize('NFKD', char) if not unicodedata.combining(c))
+    try:
+        base.encode(ENCODING)
+        return base or '?'
+    except UnicodeEncodeError:
+        return '?'
+
+def clean_text(value, max_length):
+    """Makes free text (names, addresses, purpose) safe for a UPN field.
+
+    Collapses line breaks and other whitespace to single spaces, replaces
+    characters outside ISO-8859-2 with the closest encodable ones, and cuts
+    the result to max_length.
+    """
+    text = ' '.join(str(value or '').split()).translate(_REPLACEMENTS)
+    return ''.join(_encodable_char(char) for char in text)[:max_length].strip()
 
 # NOTE: This whole UPN QR thing is somewhat specific to Slovenia, and to keep a clear
 # relation to the UPN QR specification, the field names in the data classes below are
@@ -42,6 +91,7 @@ class Oseba:
     _validator_ime = _constrain_length('ime', 33)
     _validator_ulica = _constrain_length('ulica', 33)
     _validator_kraj = _constrain_length('kraj', 33)
+    _validator_encodable = _constrain_encodable('ime', 'ulica', 'kraj')
 
 @dataclass
 class Placnik(Oseba):
@@ -60,7 +110,7 @@ class Data:
     """Data in the UPN form."""
     placnik : Placnik
     prejemnik : Prejemnik
-    znesek : float
+    znesek : Decimal
     koda_namena : str
     namen_placila : str
     rok_placila : datetime.date
@@ -68,13 +118,24 @@ class Data:
 
     _validator_koda_namena = _constrain_pattern('koda_namena', PATTERN_KODA_NAMENA)
     _validator_namen_placila = _constrain_length('namen_placila', 42)
+    _validator_namen_placila_encodable = _constrain_encodable('namen_placila')
     _validator_referenca = _constrain_pattern('referenca', PATTERN_REFERENCA)
 
-    @validator('znesek')
+    @field_validator('znesek')
+    @classmethod
     def _validator_znesek(cls, value):
-        if value < 0 or value >= 1e9:
+        if value < 0 or value >= Decimal('1e9'):
             raise ValueError('invalid amount')
         return value
+
+def amount_in_cents(amount):
+    """Formats an amount in EUR as a string of whole cents.
+
+    Uses Decimal arithmetic: with floats, e.g. ``19.99 * 100`` is
+    ``1998.9999999999998`` and would encode as 1998 cents.
+    """
+    cents = (Decimal(amount) * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP)
+    return str(int(cents))
 
 def control_sum(inputStrings):
     """Calculates the control sum for the given UPN string."""
@@ -91,7 +152,7 @@ def upn_string(data):
         data.placnik.ime,
         data.placnik.ulica,
         data.placnik.kraj,
-        f'{math.floor(data.znesek * 100)}'.zfill(11),
+        amount_in_cents(data.znesek).zfill(11),
         '', # datum plačila
         '', # nujno
         data.koda_namena,
@@ -109,7 +170,7 @@ def upn_string(data):
 
 def make_from_string(string, mask=-1):
     """Creates a QR object from the string formatted by upn_string()."""
-    segments = [QrSegment.make_eci(4), QrSegment.make_bytes(string.encode(ENCODING, errors='ignore'))]
+    segments = [QrSegment.make_eci(4), QrSegment.make_bytes(string.encode(ENCODING))]
     return QrCode.encode_segments(
         segments,
         ecl=QrCode.Ecc.MEDIUM,
@@ -159,7 +220,7 @@ def to_svg(qr, border: int = 0) -> str:
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
 <svg xmlns="http://www.w3.org/2000/svg" version="1.1" viewBox="0 0 {box_size} {box_size}" stroke="none">
         <rect width="100%" height="100%" fill="#FFFFFF"/>
-        <path d="{to_svg_path(qr)}" fill="#000000"/>
+        <path d="{to_svg_path(qr, border)}" fill="#000000"/>
 </svg>
 """
 
@@ -167,7 +228,7 @@ def to_svg(qr, border: int = 0) -> str:
 def to_svg_path(qr, border: int = 0, x0=0, y0=0, s=1):
     if border < 0:
         raise ValueError("Border must be non-negative")
-    to_paths = lambda x, y, module: f"M{x0+x*s+border},{y0+y*s+border}h{s}v{s}h-{s}z" if module else ''
+    to_paths = lambda x, y, module: f"M{x0+(x+border)*s},{y0+(y+border)*s}h{s}v{s}h-{s}z" if module else ''
     transformed = transform(qr, to_paths, border)
     parts = [elm for line in transformed for elm in line if elm]
     return ' '.join(parts)
